@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import random
 import select
 import sys
 import termios
@@ -18,6 +19,9 @@ LANE_HEIGHT = 18
 MIN_COLUMNS = 50
 MIN_ROWS = 26
 BALLS_PER_GAME = 9
+GUTTER_POINTS = 50
+GUTTER_POSITIONS = (1.0, LANE_WIDTH - 2.0)
+MISS_POSITION = 18.0
 TARGETS = (
     (5, 100),
     (13, 250),
@@ -29,8 +33,9 @@ TARGETS = (
 
 @dataclass(frozen=True)
 class Shot:
-    aim: float
-    power: float
+    position: float
+    points: int
+    result: str
 
 
 def clamp(value: float, minimum: float, maximum: float) -> float:
@@ -45,17 +50,49 @@ def target_score(position: float) -> int:
     return 0
 
 
+def resolve_shot(
+    selected_target: int, rng: random.Random | None = None
+) -> Shot:
+    """Choose a landing result, biased toward the player's selected target."""
+    if not 0 <= selected_target < len(TARGETS):
+        raise ValueError("selected target is out of range")
+
+    rng = rng or random.Random()
+    outcomes: list[Shot] = []
+    weights: list[int] = []
+    for index, (position, points) in enumerate(TARGETS):
+        if index == selected_target:
+            result = f"Hit the {points}-point target!"
+            weight = 50
+        elif abs(index - selected_target) == 1:
+            result = f"Drifted into the {points}-point target!"
+            weight = 12
+        else:
+            result = f"Drifted into the {points}-point target!"
+            weight = 5
+        outcomes.append(Shot(position, points, result))
+        weights.append(weight)
+
+    gutter_position = rng.choice(GUTTER_POSITIONS)
+    outcomes.append(
+        Shot(gutter_position, GUTTER_POINTS, "In the gutter! 50 points!")
+    )
+    weights.append(10)
+    outcomes.append(Shot(MISS_POSITION, 0, "Missed the targets!"))
+    weights.append(6)
+
+    return rng.choices(outcomes, weights=weights, k=1)[0]
+
+
 def shot_path(shot: Shot, steps: int = 16) -> Iterable[tuple[float, int]]:
     """Generate the ball positions for a shot."""
     start_x = LANE_WIDTH / 2
-    end_x = start_x + clamp(shot.aim, -1.0, 1.0) * 16
-    curve = (1.0 - shot.power) * 0.35
+    end_x = shot.position
 
     for step in range(steps):
         progress = step / max(1, steps - 1)
         x = start_x + (end_x - start_x) * progress
-        x += curve * (progress - progress * progress)
-        x = clamp(x, 2, LANE_WIDTH - 3)
+        x = clamp(x, 1, LANE_WIDTH - 2)
         y = round(LANE_HEIGHT - 1 - progress * (LANE_HEIGHT - 2))
         yield x, y
 
@@ -79,11 +116,13 @@ def read_key(timeout: float = 0.05) -> str | None:
 
 class Game:
     def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
         self.score = 0
         self.balls = BALLS_PER_GAME
-        self.aim = 0.0
-        self.power = 0.55
-        self.message = "Use arrows to aim and set power; press SPACE to roll!"
+        self.selected_target = 2
+        self.message = "Choose a target with ←/→, then press SPACE to roll!"
         self.tick = 0
 
     def handle_key(self, key: str | None) -> bool:
@@ -91,17 +130,13 @@ class Game:
         if key in {"q", "esc"}:
             return False
         if key == "left":
-            self.aim = clamp(self.aim - 0.25, -1.0, 1.0)
-            self.message = "Aim adjusted"
+            self.selected_target = (self.selected_target - 1) % len(TARGETS)
+            self.message = "Target selected"
         elif key == "right":
-            self.aim = clamp(self.aim + 0.25, -1.0, 1.0)
-            self.message = "Aim adjusted"
-        elif key == "up":
-            self.power = clamp(self.power + 0.08, 0.2, 1.0)
-            self.message = "Power increased"
-        elif key == "down":
-            self.power = clamp(self.power - 0.08, 0.2, 1.0)
-            self.message = "Power reduced"
+            self.selected_target = (self.selected_target + 1) % len(TARGETS)
+            self.message = "Target selected"
+        elif key == "r":
+            self.reset()
         elif key in {" ", "\r", "\n"}:
             self.roll()
         return True
@@ -111,44 +146,41 @@ class Game:
             return
 
         self.balls -= 1
-        shot = Shot(self.aim, self.power)
-        steps = round(8 + 13 * (1 - shot.power))
-        final_x = 0.0
+        shot = resolve_shot(self.selected_target)
         trail: list[tuple[float, int]] = []
-        for x, y in shot_path(shot, steps):
-            final_x = x
+        for x, y in shot_path(shot, steps=18):
             trail.append((x, y))
             if not draw_frame(self, x, y, trail[-5:]):
                 return
             time.sleep(0.045)
 
-        points = target_score(final_x)
-        if points:
-            self.score += points
-            self.message = f"Nice! {points} points!"
-        else:
-            self.message = "Miss! Try a different aim."
+        self.score += shot.points
+        self.message = shot.result
 
         if self.balls == 0:
             self.message += "  Game over!"
 
     def run(self) -> None:
-        while self.balls > 0:
+        while True:
+            while self.balls > 0:
+                if not draw_frame(self):
+                    if not self.wait_for_resize():
+                        return
+                    continue
+                key = read_key()
+                if not self.handle_key(key):
+                    return
+
             if not draw_frame(self):
                 if not self.wait_for_resize():
                     return
-                continue
-            key = read_key()
-            if not self.handle_key(key):
-                return
-
-        if not draw_frame(self):
-            if not self.wait_for_resize():
-                return
-        while True:
-            key = read_key(0.1)
-            if key in {"q", "esc", " ", "\r", "\n"}:
-                return
+            while True:
+                key = read_key(0.1)
+                if key == "r":
+                    self.reset()
+                    break
+                if key in {"q", "esc", " ", "\r", "\n"}:
+                    return
 
     def wait_for_resize(self) -> bool:
         while not terminal_fits():
@@ -187,11 +219,8 @@ def lane_lines(
             rows[2][center + offset] = "·"
         rows[2][center] = "○"
 
-    if ball_x is None:
-        preview = list(shot_path(Shot(game.aim, game.power), steps=14))
-        for x, y in preview[2:-1]:
-            if rows[y][round(x)] == " ":
-                rows[y][round(x)] = "·"
+    for center, _ in TARGETS:
+        rows[3][center] = "▼" if center == TARGETS[game.selected_target][0] else " "
 
     for x, y in trail or []:
         if rows[y][round(x)] == " ":
@@ -213,7 +242,7 @@ def styled_lane(rows: list[str], tick: int) -> list[str]:
             elif character.isdigit():
                 color = 93 if tick % 2 else 33
                 output.append(f"\x1b[1;{color}m{character}\x1b[0m")
-            elif character in "○·":
+            elif character in "○·▼":
                 output.append(f"\x1b[1;33m{character}\x1b[0m")
             elif character == "●":
                 output.append(f"\x1b[1;95m{character}\x1b[0m")
@@ -246,7 +275,7 @@ def draw_resize_message() -> None:
         "",
         "\x1b[1;33mResize this terminal, or press Q to quit.\x1b[0m",
     ]
-    sys.stdout.write("\n".join(lines))
+    sys.stdout.write("\r\n".join(lines))
     sys.stdout.flush()
 
 
@@ -261,10 +290,6 @@ def draw_frame(
         return False
 
     game.tick += 1
-    power_blocks = round(game.power * 10)
-    power_bar = "█" * power_blocks + "░" * (10 - power_blocks)
-    aim_position = round((game.aim + 1) * 10)
-    aim_marker = " " * aim_position + "▲"
     title_colors = (36, 35, 34)
     title_color = title_colors[game.tick % len(title_colors)]
     lane = styled_lane(lane_lines(game, ball_x, ball_y, trail), game.tick)
@@ -277,12 +302,12 @@ def draw_frame(
         "",
         *lane,
         "",
-        f"\x1b[1;32mPOWER\x1b[0m [{power_bar}] {round(game.power * 100):3d}%",
-        f"\x1b[1;35mAIM\x1b[0m   [{aim_marker:<20}]",
+        f"\x1b[1;35mTARGET\x1b[0m "
+        f"{TARGETS[game.selected_target][1]} points",
         f"\x1b[1;35m{game.message}\x1b[0m",
-        "\x1b[36m←/→ aim   ↑/↓ power   SPACE roll   Q quit\x1b[0m",
+        "\x1b[36m←/→ select target   SPACE roll   R reset   Q quit\x1b[0m",
     ]
-    sys.stdout.write("\n".join(lines))
+    sys.stdout.write("\r\n".join(lines))
     sys.stdout.flush()
     return True
 
